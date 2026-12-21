@@ -1,0 +1,383 @@
+"""Run the whole feasibility test on one clip.
+
+    python run.py CLIP.mp4 OUT_DIR [--start-frame N] [--target X,Y]
+
+Writes to OUT_DIR:
+  <name>_tracked.mp4   the clip with the skeleton, head direction, hands and
+                       ski lines drawn on, plus a zoomed panel with the numbers
+  <name>_frames.csv    every number, every frame
+  <name>_summary.json  how well each part was tracked
+
+--target X,Y picks the skier on the start frame, as fractions of the picture
+(0,0 = top left). Without it the largest person is used.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from metrics import frame_metrics, ski_state, smooth_orientation  # noqa: E402
+from pose import IDX, PoseRunner, smooth_series  # noqa: E402
+from skis import foot_angles, near_frame_ok, ski_edges  # noqa: E402
+from tracking import Box, PersonDetector, smooth_boxes, track  # noqa: E402
+
+MODELS = HERE / "models"
+DET_MODEL = "efficientdet_lite2.tflite"
+POSE_MODEL = "pose_landmarker_heavy.task"
+MODEL_URLS = {
+    DET_MODEL: "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite2/float32/latest/efficientdet_lite2.tflite",
+    POSE_MODEL: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/latest/pose_landmarker_heavy.task",
+}
+
+# colours (BGR)
+C_UPPER = (0, 150, 255)   # shoulders and arms: orange
+C_LOWER = (90, 220, 60)   # hips and legs: green
+C_TORSO = (200, 200, 200)
+C_HEAD = (255, 255, 255)
+C_GAZE = (0, 235, 255)    # head direction: yellow
+C_HAND = (255, 220, 0)    # hands: light blue
+C_JOINT = (60, 60, 255)   # joints: red
+SKI_COL = {"parallel": (90, 220, 60), "slightly off": (0, 200, 255), "not parallel": (60, 60, 255),
+           "unknown": (180, 180, 180)}
+
+UPPER = [("l_shoulder", "r_shoulder"), ("l_shoulder", "l_elbow"), ("l_elbow", "l_wrist"),
+         ("r_shoulder", "r_elbow"), ("r_elbow", "r_wrist")]
+TORSO = [("l_shoulder", "l_hip"), ("r_shoulder", "r_hip")]
+LOWER = [("l_hip", "r_hip"), ("l_hip", "l_knee"), ("l_knee", "l_ankle"), ("r_hip", "r_knee"),
+         ("r_knee", "r_ankle"), ("l_ankle", "l_heel"), ("l_heel", "l_foot"), ("l_ankle", "l_foot"),
+         ("r_ankle", "r_heel"), ("r_heel", "r_foot"), ("r_ankle", "r_foot")]
+
+
+def ensure_models():
+    MODELS.mkdir(exist_ok=True)
+    for name, url in MODEL_URLS.items():
+        p = MODELS / name
+        if not p.exists():
+            print(f"downloading {name}")
+            subprocess.run(["curl", "-sSfL", "-o", str(p), url], check=True)
+
+
+def read_frames(path):
+    cap = cv2.VideoCapture(str(path))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    if fps > 120 or fps < 5:  # screen recordings sometimes report nonsense
+        fps = 30.0
+    frames = []
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        frames.append(f)
+    return frames, fps
+
+
+# ---------------------------------------------------------------- drawing
+
+def _pt(p):
+    return int(round(p[0])), int(round(p[1]))
+
+
+def draw_overlay(f, P, m, skis, th):
+    """Draw on frame f (in place). P = (33,2) smoothed points; th = line width."""
+    if np.isnan(P[0, 0]):
+        return
+    for group, col in ((TORSO, C_TORSO), (UPPER, C_UPPER), (LOWER, C_LOWER)):
+        for a, b in group:
+            cv2.line(f, _pt(P[IDX[a]]), _pt(P[IDX[b]]), col, th, cv2.LINE_AA)
+    for k in ("l_hip", "r_hip", "l_knee", "r_knee", "l_ankle", "r_ankle", "l_shoulder", "r_shoulder"):
+        cv2.circle(f, _pt(P[IDX[k]]), th + 1, C_JOINT, -1, cv2.LINE_AA)
+    # hands
+    for s in "lr":
+        hand = np.mean(P[[IDX[f"{s}_{k}"] for k in ("wrist", "index", "pinky", "thumb")]], axis=0)
+        cv2.circle(f, _pt(hand), 2 * th + 2, C_HAND, th, cv2.LINE_AA)
+    # head: ring + direction arrow
+    ears = (P[IDX["l_ear"]] + P[IDX["r_ear"]]) / 2
+    head_r = max(4.0, 0.9 * np.linalg.norm(P[IDX["l_ear"]] - P[IDX["r_ear"]]))
+    cv2.circle(f, _pt(ears), int(head_r * 1.15), C_HEAD, max(1, th - 1), cv2.LINE_AA)
+    if "head_yaw_vs_camera" in m:
+        yaw, pitch = np.radians(m["head_yaw_vs_camera"]), np.radians(m["head_pitch_down"])
+        d = np.array([np.sin(yaw) * np.cos(pitch), np.sin(pitch)])  # image-plane part of the direction
+        L = 3.5 * head_r
+        tip = P[IDX["nose"]] + d * L
+        cv2.arrowedLine(f, _pt(P[IDX["nose"]]), _pt(tip), C_GAZE, th, cv2.LINE_AA, tipLength=0.3)
+    # skis
+    status = skis.get("status", "unknown")
+    for s in "lr":
+        a = skis.get(f"{s}_angle", np.nan)
+        if np.isnan(a):
+            continue
+        boot = np.mean(P[[IDX[f"{s}_heel"], IDX[f"{s}_foot"]]], axis=0)
+        shin = np.linalg.norm(P[IDX[f"{s}_knee"]] - P[IDX[f"{s}_ankle"]])
+        u = np.array([np.cos(np.radians(a)), -np.sin(np.radians(a))]) * 1.3 * shin
+        col = SKI_COL[status]
+        w = th + 1 if skis.get(f"{s}_src") == "edge" else max(1, th - 1)
+        cv2.line(f, _pt(boot - u), _pt(boot + u), col, w, cv2.LINE_AA)
+
+
+def _text(img, s, org, scale, col=(255, 255, 255), bold=2):
+    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), bold + 3, cv2.LINE_AA)
+    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, col, bold, cv2.LINE_AA)
+
+
+def _side(v, pos="left", neg="right"):
+    return pos if v >= 0 else neg
+
+
+MIN_RELIABLE_HEIGHT = 90  # px; below this the pose was often wrong in the test clips
+
+
+def panel_lines(m, skis, t, status, box=None):
+    L = [(f"{t:5.1f} s", (200, 200, 200))]
+    if box is not None and box.h < MIN_RELIABLE_HEIGHT and status != "lost":
+        L[0] = (f"{t:5.1f} s   SKIER TOO SMALL: numbers unreliable", (60, 60, 255))
+    if status == "lost":
+        return L + [("Skier not found", (60, 60, 255))]
+    if not m:
+        return L + [("No body pose this frame", (60, 60, 255))]
+    look = "DOWN at skis" if m["head_pitch_down"] > 25 else ("ahead" if m["head_pitch_down"] > -15 else "up")
+    L += [
+        (f"Head: turned {abs(m['head_turn_vs_chest']):.0f} deg to {_side(m['head_turn_vs_chest'])}", C_GAZE),
+        (f"  looking {look} ({m['head_pitch_down']:+.0f} deg)", C_GAZE),
+        (f"Shoulders: tilt {abs(m['shoulder_tilt']):.0f} deg, {_side(m['shoulder_tilt'])} up", C_UPPER),
+        (f"Hips: tilt {abs(m['hip_tilt']):.0f} deg, {_side(m['hip_tilt'])} up", C_LOWER),
+        (f"Hands ahead of chest: L {m['l_hand_forward']:+.1f}  R {m['r_hand_forward']:+.1f}", C_HAND),
+        (f"Hands above hips:     L {m['l_hand_height']:+.1f}  R {m['r_hand_height']:+.1f}", C_HAND),
+        (f"Hip bend:   L {m['l_hip_bend']:3.0f}  R {m['r_hip_bend']:3.0f}", C_LOWER),
+        (f"Knee bend:  L {m['l_knee_bend']:3.0f}  R {m['r_knee_bend']:3.0f}", C_LOWER),
+        (f"Ankle bend: L {m['l_ankle_bend']:3.0f}  R {m['r_ankle_bend']:3.0f}", C_LOWER),
+    ]
+    st = skis.get("status", "unknown")
+    if st == "unknown":
+        L.append(("Skis: not seen clearly", SKI_COL[st]))
+    else:
+        L.append((f"Skis: {skis['diff']:.0f} deg apart = {st.upper()}", SKI_COL[st]))
+    return L
+
+
+def draw_compass(img, cx, cy, r, m):
+    """Top-down view: camera at the bottom. Orange = chest, yellow = head."""
+    cv2.circle(img, (cx, cy), r, (90, 90, 90), 1, cv2.LINE_AA)
+    _text(img, "camera", (cx - 30, cy + r + 20), 0.5, (160, 160, 160), 1)
+    if "chest_yaw_vs_camera" not in m:
+        return
+    for key, col, k in (("chest_yaw_vs_camera", C_UPPER, 1.0), ("head_yaw_vs_camera", C_GAZE, 0.7)):
+        a = np.radians(m[key])
+        # yaw 0 = facing the camera = pointing down on the compass
+        tip = (int(cx + np.sin(a) * r * k), int(cy + np.cos(a) * r * k))
+        cv2.arrowedLine(img, (cx, cy), tip, col, max(3, r // 18), cv2.LINE_AA, tipLength=0.25)
+
+
+def _zoom(frame, P, m, skis, box, zs):
+    """Square close-up of the skier, drawn at its own resolution so lines stay crisp."""
+    zoom = np.full((zs, zs, 3), 30, np.uint8)
+    if box is None:
+        return zoom
+    side = 1.25 * max(box.w, box.h)
+    s = zs / side
+    M = np.array([[s, 0, -(box.cx - side / 2) * s], [0, s, -(box.cy - side / 2) * s]], np.float32)
+    zoom = cv2.warpAffine(frame, M, (zs, zs), flags=cv2.INTER_CUBIC, borderValue=(30, 30, 30))
+    if not np.isnan(P[0, 0]):
+        Pz = P * s + M[:, 2]
+        shin = np.linalg.norm(Pz[IDX["l_knee"]] - Pz[IDX["l_ankle"]])
+        draw_overlay(zoom, Pz, m, skis, int(np.clip(shin / 20, 2, 5)))
+    return zoom
+
+
+def compose(frame, P, m, skis, box, t, status, portrait):
+    """Landscape clips -> 1920x1080; portrait clips -> 1080x1170."""
+    H, W = frame.shape[:2]
+    shin = np.nan if np.isnan(P[0, 0]) else np.linalg.norm(P[IDX["l_knee"]] - P[IDX["l_ankle"]])
+    th = int(np.clip((shin if not np.isnan(shin) else 40) / 18, 1, 6))
+    f = frame.copy()
+    draw_overlay(f, P, m, skis, th)
+    if box is not None:
+        x0, y0, x1, y1 = box.xyxy()
+        cv2.rectangle(f, (int(x0), int(y0)), (int(x1), int(y1)),
+                      (255, 255, 255) if status == "detected" else (0, 200, 255), max(2, th // 2))
+    lines = panel_lines(m, skis, t, status, box)
+    if portrait:
+        main = cv2.resize(f, (540, int(H * 540 / W)))
+        ch = main.shape[0]
+        right = np.full((ch, 540, 3), 25, np.uint8)
+        right[:540] = _zoom(frame, P, m, skis, box, 540)
+        y = 540 + 36
+        for s, col in lines:
+            _text(right, s, (12, y), 0.68, col)
+            y += 34
+        draw_compass(right, 540 - 80, ch - 85, 55, m)
+        return np.hstack([main, right])
+    canvas = np.full((1080, 1920, 3), 25, np.uint8)
+    canvas[:720, :1280] = cv2.resize(f, (1280, 720))
+    canvas[:640, 1280:] = _zoom(frame, P, m, skis, box, 640)
+    # numbers in two columns under the picture
+    half = (len(lines) + 1) // 2
+    for col_i, chunk in enumerate((lines[:half], lines[half:])):
+        y = 720 + 48
+        for s, col in chunk:
+            _text(canvas, s, (20 + col_i * 640, y), 0.85, col)
+            y += 46
+    draw_compass(canvas, 1280 + 320, 640 + 205, 140, m)
+    _text(canvas, "seen from above", (1280 + 220, 640 + 40), 0.7, (170, 170, 170), 1)
+    _text(canvas, "orange = chest  yellow = head", (1280 + 150, 1080 - 15), 0.6, (170, 170, 170), 1)
+    return canvas
+
+
+# ---------------------------------------------------------------- main
+
+def jitter(points, body_h):
+    """Median second difference of points over time, in % of body height."""
+    d = points[2:] - 2 * points[1:-1] + points[:-2]
+    n = np.linalg.norm(d, axis=-1).mean(axis=-1) / body_h[1:-1]
+    return float(np.nanmedian(n) * 100)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("video")
+    ap.add_argument("out")
+    ap.add_argument("--start-frame", type=int, default=0)
+    ap.add_argument("--target", default=None)
+    ap.add_argument("--name", default=None)
+    ap.add_argument("--reuse", action="store_true", help="reuse saved tracking and pose from a previous run")
+    args = ap.parse_args()
+    ensure_models()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    name = args.name or Path(args.video).stem
+    t0 = time.time()
+
+    frames, fps = read_frames(args.video)
+    n = len(frames)
+    H, W = frames[0].shape[:2]
+    portrait = H > W
+    target = tuple(map(float, args.target.split(","))) if args.target else None
+
+    print(f"{name}: {n} frames at {fps:.1f} fps, {W}x{H}")
+    cache = out / f"{name}_raw.npz"
+    if args.reuse and cache.exists():
+        c = np.load(cache)
+        sboxes = [None if np.isnan(b[0]) else Box(*b) for b in c["boxes"]]
+        status, img_raw, vis, world = list(c["status"]), c["img"], c["vis"], c["world"]
+    else:
+        det = PersonDetector(str(MODELS / DET_MODEL))
+        boxes, status = track(frames, det, args.start_frame, target)
+        sboxes = smooth_boxes(boxes)
+        print(f"  tracking done {time.time() - t0:.0f}s")
+        img_raw, vis, world = PoseRunner(str(MODELS / POSE_MODEL)).run(frames, sboxes, fps)
+        print(f"  pose done {time.time() - t0:.0f}s")
+        np.savez_compressed(cache, img=img_raw, vis=vis, world=world, status=np.array(status),
+                            boxes=np.array([[b.cx, b.cy, b.w, b.h] if b else [np.nan] * 4 for b in sboxes]))
+    img = smooth_series(img_raw, fps, min_cutoff=1.2, beta=0.01)
+    world_s = smooth_series(world, fps, min_cutoff=1.2, beta=0.5)
+
+    # skis, per frame, then smoothed over time
+    edge = np.full((n, 2), np.nan)
+    strength = np.zeros((n, 2))
+    foot = np.full((n, 2), np.nan)
+    for i in range(n):
+        if np.isnan(img[i, 0, 0]):
+            continue
+        if not near_frame_ok(img[i], W, H) or sboxes[i] is None or sboxes[i].h < MIN_RELIABLE_HEIGHT:
+            continue
+        foot[i] = foot_angles(img[i])
+        r = ski_edges(frames[i], img[i])
+        for j, s in enumerate("lr"):
+            if r[s] is not None:
+                edge[i, j], strength[i, j] = r[s][0], r[s][1]
+    edge_s = np.stack([smooth_orientation(edge[:, j]) for j in range(2)], 1)
+    foot_s = np.stack([smooth_orientation(foot[:, j], min_count=5) for j in range(2)], 1)
+    print(f"  skis done {time.time() - t0:.0f}s")
+
+    rows, metrics_all, ski_all = [], [], []
+    for i in range(n):
+        m = frame_metrics(img[i], world_s[i], vis[i]) if not np.isnan(img[i, 0, 0]) else {}
+        sk = {}
+        for j, s in enumerate("lr"):
+            if not np.isnan(edge_s[i, j]):
+                sk[f"{s}_angle"], sk[f"{s}_src"] = edge_s[i, j], "edge"
+            elif not np.isnan(foot_s[i, j]):
+                sk[f"{s}_angle"], sk[f"{s}_src"] = foot_s[i, j], "boot"
+            else:
+                sk[f"{s}_angle"], sk[f"{s}_src"] = np.nan, "none"
+        sk["diff"], sk["status"] = ski_state(sk["l_angle"], sk["r_angle"])
+        metrics_all.append(m)
+        ski_all.append(sk)
+        row = {"frame": i, "time_s": round(i / fps, 3), "track": status[i]}
+        row.update({k: round(v, 2) for k, v in m.items()})
+        row.update({"ski_l_angle": sk["l_angle"], "ski_l_source": sk["l_src"], "ski_r_angle": sk["r_angle"],
+                    "ski_r_source": sk["r_src"], "skis_apart_deg": sk["diff"], "skis": sk["status"]})
+        for k, nm in enumerate(("nose", "l_shoulder", "r_shoulder", "l_wrist", "r_wrist", "l_hip", "r_hip",
+                                "l_knee", "r_knee", "l_ankle", "r_ankle")):
+            row[f"{nm}_x"], row[f"{nm}_y"] = (round(float(v), 1) for v in img[i, IDX[nm]])
+            row[f"{nm}_vis"] = round(float(vis[i, IDX[nm]]), 2)
+        rows.append(row)
+
+    keys = list(dict.fromkeys(k for r in rows for k in r))
+    with open(out / f"{name}_frames.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=keys)
+        w.writeheader()
+        w.writerows(rows)
+
+    # ---- summary
+    has_pose = ~np.isnan(img_raw[:, 0, 0])
+    groups = {
+        "head": ["nose", "l_ear", "r_ear"], "shoulders": ["l_shoulder", "r_shoulder"],
+        "hands": ["l_wrist", "r_wrist", "l_index", "r_index"], "hips": ["l_hip", "r_hip"],
+        "knees": ["l_knee", "r_knee"], "ankles": ["l_ankle", "r_ankle", "l_heel", "r_heel", "l_foot", "r_foot"],
+    }
+    body_h = np.linalg.norm(img_raw[:, IDX["nose"]] - (img_raw[:, IDX["l_ankle"]] + img_raw[:, IDX["r_ankle"]]) / 2, axis=1)
+    lower = [IDX[k] for k in ("l_hip", "r_hip", "l_knee", "r_knee", "l_ankle", "r_ankle")]
+    st = [s["status"] for s in ski_all]
+    summary = {
+        "clip": name, "frames": n, "fps": round(fps, 2),
+        "skier_tracked_pct": round(100 * sum(s != "lost" for s in status) / n, 1),
+        "skier_detected_pct": round(100 * status.count("detected") / n, 1),
+        "pose_found_pct": round(100 * has_pose.mean(), 1),
+        "median_skier_height_px": round(float(np.nanmedian([b.h for b in sboxes if b is not None])), 0),
+        "skier_big_enough_pct": round(100 * float(np.mean([b is not None and b.h >= MIN_RELIABLE_HEIGHT for b in sboxes])), 1),
+        "mean_visibility": {g: round(float(vis[has_pose][:, [IDX[k] for k in ks]].mean()), 2) if has_pose.any() else 0
+                            for g, ks in groups.items()},
+        "jitter_pct_body_height": {
+            "raw": round(jitter(img_raw[:, lower], body_h), 2),
+            "smoothed": round(jitter(img[:, lower], body_h), 2),
+        },
+        "skis": {
+            "both_found_by_edge_pct": round(100 * float(np.mean(~np.isnan(edge_s).any(1))), 1),
+            "each_ski_found_by_edge_pct": [round(100 * float(np.mean(~np.isnan(edge_s[:, j]))), 1) for j in range(2)],
+            "status_pct": {k: round(100 * st.count(k) / n, 1) for k in SKI_COL},
+        },
+        "seconds_to_process": round(time.time() - t0, 1),
+    }
+    with open(out / f"{name}_summary.json", "w") as fh:
+        json.dump(summary, fh, indent=2)
+    print(json.dumps(summary, indent=2))
+
+    # ---- video
+    first = compose(frames[0], img[0], metrics_all[0], ski_all[0], sboxes[0], 0, status[0], portrait)
+    h, w = first.shape[:2]
+    h, w = h - h % 2, w - w % 2
+    ff = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
+                           "-r", f"{fps}", "-i", "-", "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+                           "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out / f"{name}_tracked.mp4")],
+                          stdin=subprocess.PIPE)
+    for i in range(n):
+        c = compose(frames[i], img[i], metrics_all[i], ski_all[i], sboxes[i], i / fps, status[i], portrait)
+        ff.stdin.write(np.ascontiguousarray(c[:h, :w]).tobytes())
+    ff.stdin.close()
+    ff.wait()
+    print(f"  video done {time.time() - t0:.0f}s")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,66 @@
+# Pose feasibility test (plan step 3)
+
+Can off-the-shelf software follow a skier in ordinary phone video well enough
+to coach from? This folder is a small, throwaway-quality test that answers
+that on three clips. It is not product code.
+
+## What it tracks
+
+| Part | How | Shown as |
+|---|---|---|
+| The skier (one person among others) | EfficientDet-Lite2 person detector, run on an enlarged window around the last position; tracked forward and backward from a start frame | white box |
+| Head, shoulders, elbows, hands, hips, knees, ankles, heels, toes | MediaPipe Pose Landmarker (heavy), 33 points, run on a square crop around the skier; smoothed with a One Euro filter | skeleton (orange = upper body, green = lower body, blue rings = hands) |
+| Looking direction | Goggles hide the eyes, so this is **head direction**: nose relative to the ears in the model's rough 3D points. Yaw (left/right) and pitch (down/up) | yellow arrow, plus a top-down compass with chest (orange) and head (yellow) |
+| Skis | Pose models have no ski points. Each ski is found as a strip (two parallel edges, opposite brightness) through its boot; falls back to the boot's heel-to-toe line when no strip is found | a line per ski, green = parallel (< 8°), amber = slightly off (8–16°), red = not parallel (> 16°) |
+
+Numbers per frame (`*_frames.csv`): head turn vs chest, head pitch, head tilt,
+shoulder and hip tilt, shoulder-hip twist, spine lean, each hand's position
+(ahead of chest and above hips, in shoulder widths), hip, knee and ankle bend
+per leg, stance width, each ski's angle and the angle between the skis.
+
+## Run it
+
+```bash
+pip install -r requirements.txt        # Linux also needs: apt-get install libegl1
+python run.py CLIP.mp4 out/ --start-frame 100                     # largest person
+python run.py CLIP.mp4 out/ --start-frame 120 --target 0.58,0.42  # tap point, fractions of the frame
+```
+
+Models download into `models/` on first run. Constant frame rate input is
+best; screen recordings were first converted with
+`ffmpeg -i in.mp4 -vf "crop=...,fps=30" -an out.mp4` to remove black bars.
+
+`--reuse` skips tracking and pose and reuses the saved `*_raw.npz`, for quick
+changes to the ski check, numbers or drawing.
+
+## Files
+
+- `tracking.py` finds and follows the skier
+- `pose.py` body points and smoothing
+- `skis.py` ski direction and the parallel check
+- `metrics.py` angles and positions from the points
+- `run.py` runs everything and writes the video, CSV and summary
+
+## Results on the first three clips (2026-12-21)
+
+Clips were screen recordings of public YouTube videos, used privately for
+this test only and not stored in this repository.
+
+| | Snowplough (14 s, skier large) | Drill (21 s, skier medium, others behind) | Carving (10 s, skier tiny until the end) |
+|---|---|---|---|
+| Skier followed | 100% of frames | 100% | 100% |
+| Body pose found | 99.8% | 100% | 94%, but only 16% of frames have the skier big enough (≥ 90 px) to trust |
+| Median skier height | 574 px | 271 px | 52 px |
+| Point jitter (after smoothing) | 0.17% of body height | 0.88% | 3.4% |
+| Ski check | wedge read as not parallel in 74% of frames (the wedge is always there, so the other 26% are misses) | parallel in 55%, slightly off 19%, wrongly not parallel 21% | not usable |
+
+Checked by eye on stills every 0.5–2 s: in the snowplough and drill clips the
+hips, knees, ankles, shoulders, head and hands stayed on the skier
+throughout. In the carving clip the skeleton is often wrong while the skier
+is under about 90 px tall.
+
+Known limits: 3D angles come from one camera and are rough (good for trends
+within a clip, not exact degrees); the shoulder-hip twist has a fixed offset
+of about 20° in the snowplough clip; head direction is not eye direction;
+the ski check is weak from a pure side view and is confused by poles, spray
+and on-screen icons.

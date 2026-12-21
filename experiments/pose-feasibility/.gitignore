@@ -1,0 +1,5 @@
+models/
+out/
+*.mp4
+*.npz
+__pycache__/
