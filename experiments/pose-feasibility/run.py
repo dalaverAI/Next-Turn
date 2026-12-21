@@ -29,7 +29,7 @@ sys.path.insert(0, str(HERE))
 
 from metrics import frame_metrics, ski_state, smooth_orientation  # noqa: E402
 from pose import IDX, PoseRunner, smooth_series  # noqa: E402
-from skis import foot_angles, near_frame_ok, ski_edges  # noqa: E402
+from skis import CROP_SHINS, WORK_SHIN, SkiSegmenter, foot_angles, near_frame_ok, ski_lines  # noqa: E402
 from tracking import Box, PersonDetector, smooth_boxes, track  # noqa: E402
 
 MODELS = HERE / "models"
@@ -88,8 +88,9 @@ def _pt(p):
     return int(round(p[0])), int(round(p[1]))
 
 
-def draw_overlay(f, P, m, skis, th):
-    """Draw on frame f (in place). P = (33,2) smoothed points; th = line width."""
+def draw_overlay(f, P, m, skis, th, to_view=lambda p: p):
+    """Draw on frame f (in place). P = (33,2) smoothed points; th = line width;
+    to_view maps full-frame pixels to f (for the zoomed view)."""
     if np.isnan(P[0, 0]):
         return
     for group, col in ((TORSO, C_TORSO), (UPPER, C_UPPER), (LOWER, C_LOWER)):
@@ -111,18 +112,17 @@ def draw_overlay(f, P, m, skis, th):
         L = 3.5 * head_r
         tip = P[IDX["nose"]] + d * L
         cv2.arrowedLine(f, _pt(P[IDX["nose"]]), _pt(tip), C_GAZE, th, cv2.LINE_AA, tipLength=0.3)
-    # skis
+    # skis: the line as outlined this frame, coloured by the smoothed check
     status = skis.get("status", "unknown")
+    col = SKI_COL[status]
     for s in "lr":
-        a = skis.get(f"{s}_angle", np.nan)
-        if np.isnan(a):
+        seg = skis.get(f"{s}_line")
+        if seg is None or np.isnan(seg[0]):
             continue
-        boot = np.mean(P[[IDX[f"{s}_heel"], IDX[f"{s}_foot"]]], axis=0)
-        shin = np.linalg.norm(P[IDX[f"{s}_knee"]] - P[IDX[f"{s}_ankle"]])
-        u = np.array([np.cos(np.radians(a)), -np.sin(np.radians(a))]) * 1.3 * shin
-        col = SKI_COL[status]
-        w = th + 1 if skis.get(f"{s}_src") == "edge" else max(1, th - 1)
-        cv2.line(f, _pt(boot - u), _pt(boot + u), col, w, cv2.LINE_AA)
+        p0, p1 = np.array(seg[:2]), np.array(seg[2:])
+        p0, p1 = to_view(p0), to_view(p1)
+        cv2.line(f, _pt(p0), _pt(p1), (0, 0, 0), th + 3, cv2.LINE_AA)
+        cv2.line(f, _pt(p0), _pt(p1), col, th + 1, cv2.LINE_AA)
 
 
 def _text(img, s, org, scale, col=(255, 255, 255), bold=2):
@@ -190,7 +190,7 @@ def _zoom(frame, P, m, skis, box, zs):
     if not np.isnan(P[0, 0]):
         Pz = P * s + M[:, 2]
         shin = np.linalg.norm(Pz[IDX["l_knee"]] - Pz[IDX["l_ankle"]])
-        draw_overlay(zoom, Pz, m, skis, int(np.clip(shin / 20, 2, 5)))
+        draw_overlay(zoom, Pz, m, skis, int(np.clip(shin / 20, 2, 5)), to_view=lambda p: p * s + M[:, 2])
     return zoom
 
 
@@ -282,21 +282,39 @@ def main():
     world_s = smooth_series(world, fps, min_cutoff=1.2, beta=0.5)
 
     # skis, per frame, then smoothed over time
-    edge = np.full((n, 2), np.nan)
-    strength = np.zeros((n, 2))
+    # the slow part (the ski outlines) is cached, so the line fitting can be re-run
+    ski_cache = out / f"{name}_skimasks.npz"
+    side = int(round(CROP_SHINS * WORK_SHIN))
+    if args.reuse and ski_cache.exists():
+        c = np.load(ski_cache)
+        have, place = c["have"], c["place"]
+        masks = np.unpackbits(c["masks"], axis=-1)[..., :side]
+    else:
+        have = np.zeros(n, bool)
+        place = np.full((n, 3), np.nan)
+        masks = np.zeros((n, side, side), np.uint8)
+        segmenter = SkiSegmenter(MODELS / "yolo11l-seg.pt")
+        for i in range(n):
+            if np.isnan(img[i, 0, 0]):
+                continue
+            if not near_frame_ok(img[i], W, H) or sboxes[i] is None or sboxes[i].h < MIN_RELIABLE_HEIGHT:
+                continue
+            seg = segmenter.mask(frames[i], img[i])
+            if seg is not None:
+                have[i], masks[i], place[i] = True, seg[0], seg[1:]
+        np.savez_compressed(ski_cache, have=have, place=place, masks=np.packbits(masks, axis=-1))
+    seg_ang = np.full((n, 2), np.nan)
+    seg_line = np.full((n, 2, 4), np.nan)
     foot = np.full((n, 2), np.nan)
     for i in range(n):
-        if np.isnan(img[i, 0, 0]):
-            continue
-        if not near_frame_ok(img[i], W, H) or sboxes[i] is None or sboxes[i].h < MIN_RELIABLE_HEIGHT:
-            continue
-        foot[i] = foot_angles(img[i])
-        r = ski_edges(frames[i], img[i])
-        for j, s in enumerate("lr"):
-            if r[s] is not None:
-                edge[i, j], strength[i, j] = r[s][0], r[s][1]
-    edge_s = np.stack([smooth_orientation(edge[:, j]) for j in range(2)], 1)
-    foot_s = np.stack([smooth_orientation(foot[:, j], min_count=5) for j in range(2)], 1)
+        if not np.isnan(img[i, 0, 0]):
+            foot[i] = foot_angles(img[i])
+        if have[i]:
+            res = ski_lines((masks[i], *place[i]), img[i])
+            for j, s in enumerate("lr"):
+                if res[s] is not None:
+                    seg_ang[i, j], _, seg_line[i, j] = res[s]
+    seg_s = np.stack([smooth_orientation(seg_ang[:, j], radius=3, min_count=3) for j in range(2)], 1)
     print(f"  skis done {time.time() - t0:.0f}s")
 
     rows, metrics_all, ski_all = [], [], []
@@ -304,19 +322,17 @@ def main():
         m = frame_metrics(img[i], world_s[i], vis[i]) if not np.isnan(img[i, 0, 0]) else {}
         sk = {}
         for j, s in enumerate("lr"):
-            if not np.isnan(edge_s[i, j]):
-                sk[f"{s}_angle"], sk[f"{s}_src"] = edge_s[i, j], "edge"
-            elif not np.isnan(foot_s[i, j]):
-                sk[f"{s}_angle"], sk[f"{s}_src"] = foot_s[i, j], "boot"
-            else:
-                sk[f"{s}_angle"], sk[f"{s}_src"] = np.nan, "none"
+            sk[f"{s}_angle"] = seg_s[i, j]
+            sk[f"{s}_line"] = seg_line[i, j]  # this frame's outline, for drawing
+            sk[f"{s}_boot_angle"] = foot[i, j]
         sk["diff"], sk["status"] = ski_state(sk["l_angle"], sk["r_angle"])
         metrics_all.append(m)
         ski_all.append(sk)
         row = {"frame": i, "time_s": round(i / fps, 3), "track": status[i]}
         row.update({k: round(v, 2) for k, v in m.items()})
-        row.update({"ski_l_angle": sk["l_angle"], "ski_l_source": sk["l_src"], "ski_r_angle": sk["r_angle"],
-                    "ski_r_source": sk["r_src"], "skis_apart_deg": sk["diff"], "skis": sk["status"]})
+        row.update({"ski_l_angle": round(sk["l_angle"], 1), "ski_r_angle": round(sk["r_angle"], 1),
+                    "boot_l_angle": round(sk["l_boot_angle"], 1), "boot_r_angle": round(sk["r_boot_angle"], 1),
+                    "skis_apart_deg": round(sk["diff"], 1), "skis": sk["status"]})
         for k, nm in enumerate(("nose", "l_shoulder", "r_shoulder", "l_wrist", "r_wrist", "l_hip", "r_hip",
                                 "l_knee", "r_knee", "l_ankle", "r_ankle")):
             row[f"{nm}_x"], row[f"{nm}_y"] = (round(float(v), 1) for v in img[i, IDX[nm]])
@@ -353,8 +369,8 @@ def main():
             "smoothed": round(jitter(img[:, lower], body_h), 2),
         },
         "skis": {
-            "both_found_by_edge_pct": round(100 * float(np.mean(~np.isnan(edge_s).any(1))), 1),
-            "each_ski_found_by_edge_pct": [round(100 * float(np.mean(~np.isnan(edge_s[:, j]))), 1) for j in range(2)],
+            "both_found_pct": round(100 * float(np.mean(~np.isnan(seg_s).any(1))), 1),
+            "each_ski_found_pct": [round(100 * float(np.mean(~np.isnan(seg_s[:, j]))), 1) for j in range(2)],
             "status_pct": {k: round(100 * st.count(k) / n, 1) for k in SKI_COL},
         },
         "seconds_to_process": round(time.time() - t0, 1),

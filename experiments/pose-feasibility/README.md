@@ -11,7 +11,7 @@ that on three clips. It is not product code.
 | The skier (one person among others) | EfficientDet-Lite2 person detector, run on an enlarged window around the last position; tracked forward and backward from a start frame | white box |
 | Head, shoulders, elbows, hands, hips, knees, ankles, heels, toes | MediaPipe Pose Landmarker (heavy), 33 points, run on a square crop around the skier; smoothed with a One Euro filter | skeleton (orange = upper body, green = lower body, blue rings = hands) |
 | Looking direction | Goggles hide the eyes, so this is **head direction**: nose relative to the ears in the model's rough 3D points. Yaw (left/right) and pitch (down/up) | yellow arrow, plus a top-down compass with chest (orange) and head (yellow) |
-| Skis | Pose models have no ski points. Each ski is found as a strip (two parallel edges, opposite brightness) through its boot; falls back to the boot's heel-to-toe line when no strip is found | a line per ski, green = parallel (< 8°), amber = slightly off (8–16°), red = not parallel (> 16°) |
+| Skis | Pose models have no ski points. A segmentation model trained on COCO, which has a "skis" class (Ultralytics YOLO11-L-seg), outlines the skis around the boots; the outline is split into one line per boot | a line per ski along the outlined ski, green = parallel (< 8°), amber = slightly off (8–16°), red = not parallel (> 16°) |
 
 Numbers per frame (`*_frames.csv`): head turn vs chest, head pitch, head tilt,
 shoulder and hip tilt, shoulder-hip twist, spine lean, each hand's position
@@ -30,14 +30,19 @@ Models download into `models/` on first run. Constant frame rate input is
 best; screen recordings were first converted with
 `ffmpeg -i in.mp4 -vf "crop=...,fps=30" -an out.mp4` to remove black bars.
 
-`--reuse` skips tracking and pose and reuses the saved `*_raw.npz`, for quick
-changes to the ski check, numbers or drawing.
+`--reuse` skips tracking, pose and ski outlines and reuses the saved
+`*_raw.npz` and `*_skimasks.npz`, for quick changes to the ski lines, numbers
+or drawing.
+
+**Licence note:** the ski model (Ultralytics YOLO11) is AGPL-3.0. Fine for
+this private test; a product would need an Ultralytics licence or a
+differently licensed model. MediaPipe is Apache-2.0.
 
 ## Files
 
 - `tracking.py` finds and follows the skier
 - `pose.py` body points and smoothing
-- `skis.py` ski direction and the parallel check
+- `skis.py` ski outlines, one line per ski, and the parallel check
 - `metrics.py` angles and positions from the points
 - `run.py` runs everything and writes the video, CSV and summary
 
@@ -52,7 +57,8 @@ this test only and not stored in this repository.
 | Body pose found | 99.8% | 100% | 94%, but only 16% of frames have the skier big enough (≥ 90 px) to trust |
 | Median skier height | 574 px | 271 px | 52 px |
 | Point jitter (after smoothing) | 0.17% of body height | 0.88% | 3.4% |
-| Ski check | wedge read as not parallel in 74% of frames (the wedge is always there, so the other 26% are misses) | parallel in 55%, slightly off 19%, wrongly not parallel 21% | not usable |
+| Ski check, first version (edges in the snow) | wedge read as not parallel in 74% of frames (the wedge is always there, so the other 26% are misses) | parallel in 55%, slightly off 19%, wrongly not parallel 21% | not usable |
+| Ski check, current version (ski outlines) | wedge read in 96% of frames, never called parallel; 4% unknown | parallel 77%, slightly off 6%, wrongly not parallel 6%, unknown 11% | parallel in the last second (12% of frames), rest unknown because the skier is too small |
 
 Checked by eye on stills every 0.5–2 s: in the snowplough and drill clips the
 hips, knees, ankles, shoulders, head and hands stayed on the skier
@@ -62,5 +68,7 @@ is under about 90 px tall.
 Known limits: 3D angles come from one camera and are rough (good for trends
 within a clip, not exact degrees); the shoulder-hip twist has a fixed offset
 of about 20° in the snowplough clip; head direction is not eye direction;
-the ski check is weak from a pure side view and is confused by poles, spray
-and on-screen icons.
+from a pure side view the two skis overlap and are reported as parallel when
+the other boot sits on the first ski's line; a ski pointing straight at the
+camera shows as a short blob and is sometimes missed; ski shadows are
+occasionally outlined as skis.

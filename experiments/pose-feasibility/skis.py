@@ -1,25 +1,34 @@
 """Step 3: where each ski points, and whether the two skis are parallel.
 
-Body-pose models have no ski points. Two independent estimates are made:
+Body-pose models have no ski points, so the skis are found separately:
 
-1. "foot": the heel-to-toe line of each boot from the pose model. A boot is
-   clamped to its ski, so this follows the ski, but it is short and noisy.
-2. "edge": the ski itself, found as long straight edges in the snow around
-   each boot (Canny edges + probabilistic Hough lines). A segment counts for a
-   boot when its line passes close to that boot and the boot sits along it.
-   The legs are masked out first so shins are not mistaken for skis.
+1. A segmentation model trained on the COCO dataset, which has a "skis"
+   class (YOLO11-L-seg), outlines the skis in a square crop around the
+   boots. It usually returns both skis as one outline.
+2. That outline is split into two skis, one per boot (see ski_lines).
 
-Angles are in the image (2D) and in degrees, 0 = pointing right, measured
-as a line orientation in [0, 180). The difference between the two skis is
-folded into [0, 90]. From a front or back view a wedge shows up as a clear
-difference; from a pure side view both skis overlap and the measure is weak.
+The boot's heel-to-toe line from the pose model is kept as a second, rough
+estimate in the CSV only; it was too noisy to draw.
+
+Angles are in the image (2D), in degrees, 0 = pointing right, as a line
+orientation in [0, 180). The difference between the two skis is folded into
+[0, 90]. From in front or behind, a wedge shows clearly; from a pure side
+view the skis overlap and a wedge is hard to see.
 """
 from __future__ import annotations
+
+import subprocess
+from pathlib import Path
 
 import cv2
 import numpy as np
 
 from pose import IDX
+
+SEG_MODEL_URL = "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo11l-seg.pt"
+COCO_SKIS = 30
+WORK_SHIN = 60.0  # working scale: the shin is resized to 60 px
+CROP_SHINS = 5.5  # crop side around the boots, in shin lengths
 
 
 def line_angle(p, q) -> float:
@@ -29,12 +38,6 @@ def line_angle(p, q) -> float:
 def angle_diff(a: float, b: float) -> float:
     d = abs(a - b) % 180.0
     return min(d, 180.0 - d)
-
-
-def _mean_orientation(angles, weights) -> float:
-    th = np.radians(np.asarray(angles)) * 2
-    w = np.asarray(weights)
-    return float((np.degrees(np.arctan2((w * np.sin(th)).sum(), (w * np.cos(th)).sum())) / 2) % 180.0)
 
 
 def near_frame_ok(img_pts: np.ndarray, W: int, H: int) -> bool:
@@ -56,114 +59,151 @@ def foot_angles(img_pts: np.ndarray):
     return tuple(out)
 
 
-def ski_edges(frame: np.ndarray, img_pts: np.ndarray):
-    """Find the line of each ski through its boot.
+class SkiSegmenter:
+    def __init__(self, model_path: Path):
+        if not model_path.exists():
+            subprocess.run(["curl", "-sSfL", "-o", str(model_path), SEG_MODEL_URL], check=True)
+        from ultralytics import YOLO  # imported here: heavy
 
-    Around each boot, every direction through the boot is tried; the ski is
-    the direction where edge pixels (Canny) form a strip: two parallel edges
-    close together with opposite brightness steps. A cone around the leg is ignored so shins never count, and
-    pixels nearer the other boot belong to the other ski.
+        self.model = YOLO(str(model_path))
 
-    Returns {"l": (angle, strength, (x0, y0, x1, y1)) | None, "r": ...}.
-    `strength` is how filled the band is with edge pixels (0..1).
-    """
-    none = {"l": None, "r": None}
-    need = [IDX[k] for k in ("l_knee", "r_knee", "l_ankle", "r_ankle", "l_heel", "r_heel", "l_foot", "r_foot")]
-    if np.any(np.isnan(img_pts[need])):
-        return none
-    shin = np.mean([np.linalg.norm(img_pts[IDX[f"{s}_knee"]] - img_pts[IDX[f"{s}_ankle"]]) for s in "lr"])
-    if shin < 15:  # skier too small to see skis
-        return none
-    boots = {s: np.mean(img_pts[[IDX[f"{s}_heel"], IDX[f"{s}_foot"]]], axis=0) for s in "lr"}
-    H, W = frame.shape[:2]
-    if not near_frame_ok(img_pts, W, H):
-        return none
-    allb = np.array(list(boots.values()))
-    reach = 2.4 * shin
-    x0 = int(max(0, allb[:, 0].min() - reach)); x1 = int(min(W, allb[:, 0].max() + reach))
-    y0 = int(max(0, allb[:, 1].min() - reach)); y1 = int(min(H, allb[:, 1].max() + reach))
-    roi = frame[y0:y1, x0:x1]
-    if roi.size == 0:
-        return none
-    scale = 60.0 / shin  # fixed working scale: shin = 60 px
-    roi = cv2.resize(roi, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-    gray = cv2.GaussianBlur(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (3, 3), 0)
-    mask = cv2.Canny(gray, 30, 90)
-    # Ignore bright, strongly coloured on-screen graphics (the snowplough clip
-    # has a dashed blue guide line drawn into the video).
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    graphic = ((hsv[..., 1] > 150) & (hsv[..., 2] > 170)).astype(np.uint8)
-    mask[cv2.dilate(graphic, np.ones((7, 7), np.uint8)) > 0] = 0
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    ys, xs = np.nonzero(mask)
-    pts = np.stack([xs, ys], 1).astype(float)
-    grad = np.stack([gx[ys, xs], gy[ys, xs]], 1)
-    grad /= np.linalg.norm(grad, axis=1, keepdims=True) + 1e-6
-    bl = {s: (boots[s] - (x0, y0)) * scale for s in "lr"}
-    out = {}
-    for s in "lr":
-        o = "r" if s == "l" else "l"
-        b = bl[s]
-        v = pts - b
-        r = np.hypot(v[:, 0], v[:, 1])
-        mine = (r < np.linalg.norm(pts - bl[o], axis=1) + 8) & (r > 22) & (r < 2.4 * 60)
-        # drop everything in a cone around the leg (boot -> knee), so the
-        # shin and thigh never count as ski
-        leg = (img_pts[IDX[f"{s}_knee"]] - (x0, y0)) * scale - b
-        leg /= np.linalg.norm(leg) + 1e-9
-        cos_leg = (v @ leg) / (r + 1e-9)
-        mine &= cos_leg < np.cos(np.radians(28))
-        mine &= v[:, 1] > -0.6 * 60  # a ski tail never rises far above the boot in the image
-        v, r, g = v[mine], r[mine], grad[mine]
-        if len(v) < 20:
-            out[s] = None
-            continue
-        # A ski is a strip: two parallel edges with opposite brightness steps.
-        # A shadow border or a snow ridge is a single step, so it scores low.
-        best = (0, 0.0, 0.0, 1)
-        for deg in range(0, 180, 2):
-            t = np.radians(deg)
-            u = np.array([np.cos(t), -np.sin(t)])
-            nrm = np.array([np.sin(t), np.cos(t)])
-            d = v @ nrm
-            gn = g @ nrm
-            near = np.abs(d) < 16
-            if near.sum() < 20:
-                continue
-            dn, gnn = d[near], gn[near]
-            for off in range(-8, 9, 2):
-                dd = dn - off
-                up = (dd > 0) & (dd <= 8)
-                lo_ = (dd < 0) & (dd >= -8)
-                for pol in (1, -1):  # 1: ski darker than snow, -1: lighter
-                    a = int((up & (pol * gnn > 0.5)).sum())
-                    b2 = int((lo_ & (pol * gnn < -0.5)).sum())
-                    sc = 2 * min(a, b2)
-                    if sc > best[0]:
-                        best = (sc, float(deg), float(off), pol)
-        cnt, deg, off, pol = best
+    def mask(self, frame: np.ndarray, img_pts: np.ndarray):
+        """Ski outline around the boots, at working scale.
+
+        Returns (mask uint8 HxW, crop_x0, crop_y0, scale) or None.
+        """
+        shin = _shin(img_pts)
+        feet = img_pts[[IDX[k] for k in ("l_ankle", "r_ankle", "l_heel", "r_heel", "l_foot", "r_foot")]]
+        c = np.nanmean(feet, axis=0)
+        side = CROP_SHINS * shin
+        x0, y0 = c[0] - side / 2, c[1] - side / 2
+        out = int(round(CROP_SHINS * WORK_SHIN))
+        size = max(out, 640)
+        s = size / side
+        M = np.array([[s, 0, -x0 * s], [0, s, -y0 * s]], np.float32)
+        crop = cv2.warpAffine(frame, M, (size, size), flags=cv2.INTER_LINEAR, borderValue=(127, 127, 127))
+        r = self.model.predict(crop, imgsz=640, conf=0.1, classes=[COCO_SKIS], verbose=False, retina_masks=True)[0]
+        if r.masks is None:
+            return None
+        m = (r.masks.data.cpu().numpy() > 0.5).any(axis=0).astype(np.uint8)
+        m = cv2.resize(m, (out, out), interpolation=cv2.INTER_NEAREST)
+        return m, x0, y0, WORK_SHIN / shin
+
+
+def _shin(img_pts):
+    return float(np.mean([np.linalg.norm(img_pts[IDX[f"{s}_knee"]] - img_pts[IDX[f"{s}_ankle"]]) for s in "lr"]))
+
+
+HALF_SKI = 1.9 * WORK_SHIN  # a ski reaches at most ~1.9 shin lengths either side of the boot
+
+
+def _best_line(v, w=7.0, reach=HALF_SKI):
+    """Direction (deg) and sideways offset of the line near the origin that covers most points v (N,2)."""
+    best = (0, 0.0, 0.0)
+    if len(v) == 0:
+        return best
+    for deg in range(0, 180, 2):
         t = np.radians(deg)
         u = np.array([np.cos(t), -np.sin(t)])
         nrm = np.array([np.sin(t), np.cos(t)])
-        dd = v @ nrm - off
-        gn = g @ nrm
-        on = (((dd > 0) & (dd <= 8) & (pol * gn > 0.5)) | ((dd < 0) & (dd >= -8) & (pol * gn < -0.5)))
-        along = v[on] @ u
-        if cnt < 40 or along.size == 0:
-            out[s] = None
-            continue
-        # refine the angle with a least-squares fit of the band's pixels
-        vb = v[on]
-        cov = np.cov(vb.T)
-        ev = np.linalg.eigh(cov)[1][:, -1]
-        deg = line_angle((0, 0), ev)
-        lo, hi = np.percentile(along, 3), np.percentile(along, 97)
-        strength = cnt / (2 * max(hi - lo, 1))
-        p0 = b + u * lo + nrm * off
-        p1 = b + u * hi + nrm * off
-        seg = tuple(np.r_[p0 / scale + (x0, y0), p1 / scale + (x0, y0)])
-        out[s] = (deg, float(min(strength, 1.0)), seg)
+        along, d = v @ u, v @ nrm
+        ok = np.abs(along) < reach
+        d = d[ok]
+        for off in range(-9, 10, 3):
+            cnt = int((np.abs(d - off) < w).sum())
+            if cnt > best[0]:
+                best = (cnt, float(deg), float(off))
+    return best
+
+
+def _fit_band(v, cnt_deg_off):
+    """Pixels on a fitted line through the boot, its refined angle, and their extent."""
+    cnt, deg, off = cnt_deg_off
+    t = np.radians(deg)
+    u = np.array([np.cos(t), -np.sin(t)])
+    nrm = np.array([np.sin(t), np.cos(t)])
+    on = (np.abs(v @ nrm - off) < 7) & (np.abs(v @ u) < HALF_SKI)
+    return on
+
+
+def _line_from_pixels(vb):
+    """Angle (deg) and end points (relative to the boot) of the long axis of pixels vb."""
+    ev_val, ev = np.linalg.eigh(np.cov(vb.T))
+    ang = line_angle((0, 0), ev[:, -1])
+    ue = np.array([np.cos(np.radians(ang)), -np.sin(np.radians(ang))])
+    a2 = vb @ ue
+    cen = vb.mean(axis=0)
+    cen = cen - ue * (cen @ ue)
+    elong = float(np.sqrt(ev_val[-1] / max(ev_val[0], 1e-6)))
+    return ang, cen + ue * np.percentile(a2, 2), cen + ue * np.percentile(a2, 98), elong
+
+
+def ski_lines(seg, img_pts: np.ndarray):
+    """Split the ski outline into one line per boot.
+
+    The ski that shows longest is fitted first (a line through its boot) and
+    its pixels are removed. The other ski is fitted to what is left near its
+    own boot. A ski pointing at the camera shows only as a short blob, so a
+    short but clearly elongated blob still counts. When nothing is left and
+    the other boot sits on the first ski's line, the skis overlap in the
+    picture (side view), which means parallel.
+
+    Returns {"l": (angle, pixels, (x0, y0, x1, y1)) | None, "r": ...}; the
+    segment is in full-frame pixels and spans the ski as outlined.
+    """
+    none = {"l": None, "r": None}
+    if seg is None:
+        return none
+    mask, cx0, cy0, k = seg
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 150:
+        return none
+    pts = np.stack([xs, ys], 1).astype(float)
+    boots = {s: (np.mean(img_pts[[IDX[f"{s}_heel"], IDX[f"{s}_foot"]]], axis=0) - (cx0, cy0)) * k for s in "lr"}
+    near = np.minimum(np.linalg.norm(pts - boots["l"], axis=1), np.linalg.norm(pts - boots["r"], axis=1))
+    pts = pts[near < HALF_SKI * 1.05]
+    if len(pts) < 150:
+        return none
+
+    def to_frame(p_rel, s):
+        p = boots[s] + p_rel
+        return p / k + (cx0, cy0)
+
+    fits = {s: _best_line(pts - boots[s]) for s in "lr"}
+    first = max("lr", key=lambda s: fits[s][0])
+    second = "r" if first == "l" else "l"
+    out = {"l": None, "r": None}
+
+    v1 = pts - boots[first]
+    on1 = _fit_band(v1, fits[first])
+    if on1.sum() < 150 or np.ptp(v1[on1] @ np.array([1.0, 0])) + np.ptp(v1[on1] @ np.array([0, 1.0])) < 0.8 * WORK_SHIN:
+        return none
+    ang1, a1, b1, _ = _line_from_pixels(v1[on1])
+    out[first] = (ang1, int(on1.sum()), tuple(np.r_[to_frame(a1, first), to_frame(b1, first)]))
+
+    # what is left for the other ski: away from the first ski's band, near its own boot
+    t = np.radians(ang1)
+    nrm1 = np.array([np.sin(t), np.cos(t)])
+    off1 = float(np.median(v1[on1] @ nrm1))
+    rest = pts[np.abs(v1 @ nrm1 - off1) > 10]
+    v2 = rest - boots[second]
+    v2 = v2[np.linalg.norm(v2, axis=1) < HALF_SKI]
+    fit2 = _best_line(v2) if len(v2) else (0, 0.0, 0.0)
+    if fit2[0] >= 150:
+        on2 = _fit_band(v2, fit2)
+        ang2, a2, b2, _ = _line_from_pixels(v2[on2])
+        if np.linalg.norm(b2 - a2) >= 0.8 * WORK_SHIN:
+            out[second] = (ang2, int(on2.sum()), tuple(np.r_[to_frame(a2, second), to_frame(b2, second)]))
+            return out
+    blob = v2[np.linalg.norm(v2, axis=1) < 1.2 * WORK_SHIN]
+    if len(blob) >= 60:
+        ang2, a2, b2, elong = _line_from_pixels(blob)
+        if elong >= 1.8:  # clearly longer than wide: a ski seen end-on
+            out[second] = (ang2, int(len(blob)), tuple(np.r_[to_frame(a2, second), to_frame(b2, second)]))
+            return out
+    # nothing left: if the other boot sits on the first ski's line, they overlap
+    if len(v2) < 60 and abs((boots[second] - boots[first]) @ nrm1 - off1) < 0.25 * WORK_SHIN:
+        out[second] = (ang1, 0, out[first][2])
     return out
 
 
