@@ -7,6 +7,8 @@ description: Pole position and plant technique, mistakes, drills (for pole track
 Use in the app: pole tracking is being added. Sources disagree on details (blocking plant on steeps vs light touch for rhythm). Conservative reading: poles are for timing and rhythm, not balance or steering.
 
 ## What correct looks like
+Specialists disagree on exact timing (see `05-specialists-and-disagreements.md`). BASS Val d'Isere names three plant positions: "closed door" (far forward, blocks hip crossover, discouraged), "open door" (about halfway to two-thirds from ski tip to toe piece, medium and long turns) and "garage door" (at the end of the turn, facing downhill, short turns, steeps, bumps). BASS: poles about 5 cm shorter than older advice, wrist not arm swing, light touch at speed.
+
 - **Carry:** hands in front, wider than the shoulders, elbows slightly bent and not tucked into the body, roughly 45-degree angles (two triangles under the arms). Pole tips point back and slightly out. V-good (hands), V-rough (tips)
 - **Plant:** a wrist flick, not a raised arm and shoulder stab. The pole goes in forward of the boot and slightly to the side of the ski. V-rough
 - **Timing:** plant (touch) when starting the turn, matching the edge change (pole touch = edge change). Too early: arm is behind when the turn starts. Too late: loses power. V-rough

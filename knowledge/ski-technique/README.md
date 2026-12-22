@@ -10,6 +10,7 @@ Status: v1, compiled 2026-12-21 from public coaching sources (listed in `sources
 | `02-mistakes-and-fixes.md` | Each mistake: how it looks, cause, best exercises, and whether a video can show it |
 | `03-exercises.md` | Each exercise: how to do it, which mistakes it fixes, what the exercise video should show |
 | `04-poles.md` | Pole position and plant: timing, hand and arm, mistakes (the app's pole tracking uses this) |
+| `05-specialists-and-disagreements.md` | Who each source is and why it counts, where specialists disagree, what could not be reached |
 | `my-insights.md` | Your own notes. Template inside. |
 | `sources.md` | Where each fact came from |
 
