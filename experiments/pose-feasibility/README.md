@@ -11,7 +11,12 @@ that on three clips. It is not product code.
 | The skier (one person among others) | EfficientDet-Lite2 person detector, run on an enlarged window around the last position; tracked forward and backward from a start frame | white box |
 | Head, shoulders, elbows, hands, hips, knees, ankles, heels, toes | MediaPipe Pose Landmarker (heavy), 33 points, run on a square crop around the skier; smoothed with a One Euro filter | skeleton (orange = upper body, green = lower body, blue rings = hands) |
 | Looking direction | Goggles hide the eyes, so this is **head direction**: nose relative to the ears in the model's rough 3D points. Yaw (left/right) and pitch (down/up) | yellow arrow, plus a top-down compass with chest (orange) and head (yellow) |
+| Poles and pole plants | No common model knows ski poles. Each pole is found from its hand: straight line pieces (OpenCV line segment detector) whose line runs through the hand and points down; the farthest piece gives the tip. A plant = tip down at boot level for 3+ frames. Each plant is placed in the turn using the sideways lean of the hips over the feet, which flips side at each edge change | pink-violet line per pole; red dot = planted |
 | Skis | Pose models have no ski points. A segmentation model trained on COCO, which has a "skis" class (Ultralytics YOLO11-L-seg), outlines the skis around the boots; the outline is split into one line per boot | a line per ski along the outlined ski, green = parallel (< 8°), amber = slightly off (8–16°), red = not parallel (> 16°) |
+
+The summary lists every pole plant with its time and where in the turn it
+fell (`turn_position` 0 = edge change at the start of the turn, 1 = edge
+change at its end; "at the edge change" when within 20% of either end).
 
 Numbers per frame (`*_frames.csv`): head turn vs chest, head pitch, head tilt,
 shoulder and hip tilt, shoulder-hip twist, spine lean, each hand's position
@@ -42,6 +47,7 @@ differently licensed model. MediaPipe is Apache-2.0.
 
 - `tracking.py` finds and follows the skier
 - `pose.py` body points and smoothing
+- `poles.py` poles, pole tips and plants
 - `skis.py` ski outlines, one line per ski, and the parallel check
 - `metrics.py` angles and positions from the points
 - `run.py` runs everything and writes the video, CSV and summary
@@ -59,6 +65,13 @@ this test only and not stored in this repository.
 | Point jitter (after smoothing) | 0.17% of body height | 0.88% | 3.4% |
 | Ski check, first version (edges in the snow) | wedge read as not parallel in 74% of frames (the wedge is always there, so the other 26% are misses) | parallel in 55%, slightly off 19%, wrongly not parallel 21% | not usable |
 | Ski check, current version (ski outlines) | wedge read in 96% of frames, never called parallel; 4% unknown | parallel 77%, slightly off 6%, wrongly not parallel 6%, unknown 11% | parallel in the last second (12% of frames), rest unknown because the skier is too small |
+
+Poles (added later): the drill skier's poles were found in 46% (left) and
+20% (right) of frames; when found, the line was on the pole in most stills
+checked. Faint, motion-blurred poles are missed. 14 plants were found in the
+drill clip; turn position is a rough estimate. In the snowplough clip (no
+poles) false poles appeared almost only under the YouTube player buttons in
+the first 3 seconds.
 
 Checked by eye on stills every 0.5–2 s: in the snowplough and drill clips the
 hips, knees, ankles, shoulders, head and hands stayed on the skier
