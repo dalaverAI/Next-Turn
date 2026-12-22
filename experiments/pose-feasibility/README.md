@@ -111,3 +111,14 @@ Edge changes were found every ~2.5-3 s in clips 1, 5 and 7, matching the turn
 rhythm. Pole plants are over-counted (32 in clip 1 for 11 edge changes): a
 pole hanging low near the snow also counts, so plants need a stillness check
 next.
+
+### Pole plants, second version (2026-12-22)
+
+With the ray-scan pole finder, poles are found in 91-99% of frames on the
+camp clips (was 41-86%) and 82% / 68% on the drill clip (was 46% / 20%).
+With the stillness rule, almost every tip-down on the camp and drill clips
+turns out to be a pole carried low or dragged, which matches the stills
+checked by eye (clip 5, drill). A clip with clear, deliberate pole plants is
+still needed to show the rule catches real ones. Clip 1 is foggy, so about a
+third of its touch-downs can't be judged. A follow camera (the filmer skiing
+behind) breaks the stillness check, because the background moves with depth.
