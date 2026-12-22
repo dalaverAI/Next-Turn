@@ -18,6 +18,7 @@ import csv
 import json
 import subprocess
 import sys
+import os
 import time
 from pathlib import Path
 
@@ -29,7 +30,7 @@ sys.path.insert(0, str(HERE))
 
 from metrics import (frame_metrics, ski_state, smooth_orientation, turn_lean, turn_position,  # noqa: E402
                      turn_position_label, turn_transitions)
-from poles import fill_short_gaps, find_poles, plant_events, tip_at_snow  # noqa: E402
+from poles import POLE_VERSION, camera_motion, fill_short_gaps, find_poles, keep_pole_identity, runs, tip_at_snow, tip_motion_states  # noqa: E402
 from pose import IDX, PoseRunner, smooth_series  # noqa: E402
 from skis import CROP_SHINS, WORK_SHIN, SkiSegmenter, foot_angles, near_frame_ok, ski_lines  # noqa: E402
 from tracking import Box, PersonDetector, smooth_boxes, track  # noqa: E402
@@ -183,7 +184,12 @@ def panel_lines(m, skis, t, status, box=None):
         if skis.get(f"pole_{s}") is None:
             pl.append(f"{nm} not seen")
         else:
-            pl.append(f"{nm} PLANTED" if skis.get(f"pole_{s}_planted") else f"{nm} in the air")
+            if skis.get(f"pole_{s}_planted"):
+                pl.append(f"{nm} PLANTED")
+            elif skis.get(f"pole_{s}_dragging"):
+                pl.append(f"{nm} low, moving with skier")
+            else:
+                pl.append(f"{nm} in the air")
     tp = skis.get("turn_pos", np.nan)
     tp_s = "" if np.isnan(tp) else f"  ({turn_position_label(tp)})"
     planted_now = any(skis.get(f"pole_{s}_planted") for s in "lr")
@@ -351,29 +357,79 @@ def main():
     print(f"  skis done {time.time() - t0:.0f}s")
 
     # poles: found from each hand, short gaps bridged, plants = tip at snow level
-    pole = np.full((n, 2, 4), np.nan)
-    for i in range(n):
-        if np.isnan(img[i, 0, 0]) or sboxes[i] is None or sboxes[i].h < MIN_RELIABLE_HEIGHT:
-            continue
-        res = find_poles(frames[i], img[i], hide_graphics=args.hide_graphics)
-        for j, s in enumerate("lr"):
-            if res[s] is not None:
-                pole[i, j] = np.r_[res[s][0], res[s][1]]
+    pole_cache = out / f"{name}_poles.npz"
+    if args.reuse and pole_cache.exists() and str(np.load(pole_cache)["version"]) == POLE_VERSION:
+        pole = np.load(pole_cache)["pole"]
+    else:
+        pole = np.full((n, 2, 4), np.nan)
+        for i in range(n):
+            if np.isnan(img_raw[i, 0, 0]) or sboxes[i] is None or sboxes[i].h < MIN_RELIABLE_HEIGHT:
+                continue
+            # unsmoothed points: the smoothing lags behind fast hands, and the pole
+            # search starts at the hand
+            res = find_poles(frames[i], img_raw[i], hide_graphics=args.hide_graphics)
+            for j, s in enumerate("lr"):
+                if res[s] is not None:
+                    pole[i, j] = np.r_[res[s][0], res[s][1]]
+        np.savez_compressed(pole_cache, pole=pole, version=POLE_VERSION)
     pole_found = ~np.isnan(pole[:, :, 0])
-    pole = fill_short_gaps(pole, img)
-    planted = np.zeros((n, 2), bool)
+    pole = keep_pole_identity(pole)
+    pole_found = ~np.isnan(pole[:, :, 0])
+    pole = fill_short_gaps(pole, img_raw)
+    # a plant: the tip is down at boot height AND stays put in the snow, i.e. it
+    # moves in the picture only with the camera, not with the skier. When the
+    # background is too plain to measure the camera (fog), the touch-down is
+    # left unjudged rather than guessed.
+    at_snow = np.zeros((n, 2), bool)
     for i in range(n):
         for j in range(2):
             if not np.isnan(pole[i, j, 0]):
-                planted[i, j] = tip_at_snow(img[i], pole[i, j, 2:])
+                at_snow[i, j] = tip_at_snow(img_raw[i], pole[i, j, 2:])
+    shin_px = np.array([np.nan if np.isnan(img_raw[i, 0, 0]) else
+                        np.mean([np.linalg.norm(img_raw[i, IDX[f"{s}_knee"]] - img_raw[i, IDX[f"{s}_ankle"]]) for s in "lr"])
+                        for i in range(n)])
+    camera = np.full((n, 2), np.nan)
+    near = np.nonzero(at_snow.any(axis=1))[0]
+    w_cam = max(1, round(0.1 * fps)) + 3
+    for t in sorted({t for i in near for t in range(max(0, i - w_cam), min(n - 1, i + w_cam))}):
+        m = camera_motion(frames[t], frames[t + 1], sboxes[t].xyxy() if sboxes[t] is not None else None)
+        if m is not None:
+            camera[t] = m
+    # per frame: is the tip fixed in the snow while the skier moves on?
+    boots = np.array([np.mean(img_raw[i, [IDX["l_ankle"], IDX["r_ankle"]]], axis=0) for i in range(n)])
+    min_run = max(2, round(0.07 * fps))
+    states = np.full((n, 2), "?")
+    planted = np.zeros((n, 2), bool)
+    unconfirmed = np.zeros((n, 2), bool)
+    drags = []
+    dragging = np.zeros((n, 2), bool)
+    touchdowns = [runs(at_snow[:, j], min_len=min_run, bridge=round(0.15 * fps)) for j in range(2)]
+    for j in range(2):
+        states[:, j] = tip_motion_states(pole[:, j, 2:], boots, camera, shin_px, fps)
+        for a, b in touchdowns[j]:
+            st = states[a:b + 1, j]
+            if np.all(st == "?"):
+                # background too plain to measure the camera pan: can't tell
+                unconfirmed[a:b + 1, j] = True
+                continue
+            for c, d in runs(st == "S", min_len=min_run):
+                planted[a + c:a + d + 1, j] = True
+            if np.mean(st == "m") >= 0.5 and b - a + 1 >= 0.3 * fps:
+                dragging[a:b + 1, j] = True
+                drags.append({"pole": "left" if j == 0 else "right",
+                              "start_s": round(a / fps, 2), "end_s": round(b / fps, 2)})
+    if os.environ.get("POLE_DEBUG"):
+        for j in range(2):
+            for a, b in touchdowns[j]:
+                print("  touchdown", "lr"[j], round(a / fps, 2), round(b / fps, 2), "".join(states[a:b + 1, j]))
     lean = turn_lean(img, fps)
     transitions = turn_transitions(lean, fps)
     plants = []
     for j, s in enumerate("lr"):
-        for a, b in plant_events(planted[:, j], fps):
+        for a, b in runs(planted[:, j], min_len=min_run, bridge=0):
             frac = turn_position(a, transitions)
             plants.append({"pole": "left" if s == "l" else "right", "start_s": round(a / fps, 2),
-                           "end_s": round(b / fps, 2), "turn_position": None if np.isnan(frac) else round(frac, 2),
+                                                      "end_s": round(b / fps, 2), "turn_position": None if np.isnan(frac) else round(frac, 2),
                            "when": turn_position_label(frac)})
     plants.sort(key=lambda p: p["start_s"])
     print(f"  poles done {time.time() - t0:.0f}s, {len(plants)} plants")
@@ -390,6 +446,7 @@ def main():
         for j, s in enumerate("lr"):
             sk[f"pole_{s}"] = None if np.isnan(pole[i, j, 0]) else pole[i, j]
             sk[f"pole_{s}_planted"] = bool(planted[i, j])
+            sk[f"pole_{s}_dragging"] = bool(dragging[i, j])
         sk["turn_pos"] = turn_position(i, transitions)
         metrics_all.append(m)
         ski_all.append(sk)
@@ -401,7 +458,9 @@ def main():
                     "lean_deg": round(float(lean[i]), 1), "turn_position": round(float(sk["turn_pos"]), 2)})
         for j, s in enumerate("lr"):
             row[f"pole_{s}_tip_x"], row[f"pole_{s}_tip_y"] = (round(float(v), 1) for v in pole[i, j, 2:])
+            row[f"pole_{s}_at_snow"] = int(at_snow[i, j])
             row[f"pole_{s}_planted"] = int(planted[i, j])
+            row[f"pole_{s}_low_moving"] = int(dragging[i, j])
         for k, nm in enumerate(("nose", "l_shoulder", "r_shoulder", "l_wrist", "r_wrist", "l_hip", "r_hip",
                                 "l_knee", "r_knee", "l_ankle", "r_ankle")):
             row[f"{nm}_x"], row[f"{nm}_y"] = (round(float(v), 1) for v in img[i, IDX[nm]])
@@ -446,7 +505,10 @@ def main():
             "found_pct": {"left": round(100 * float(pole_found[:, 0].mean()), 1),
                           "right": round(100 * float(pole_found[:, 1].mean()), 1)},
             "edge_changes_s": [round(t / fps, 2) for t in transitions],
+            "tip_down_events": int(sum(len(t) for t in touchdowns)),
             "plants": plants,
+            "drags": sorted(drags, key=lambda d: d["start_s"]),
+            "touchdowns_not_judged": int(sum(bool(unconfirmed[a, j]) for j in range(2) for a, _ in touchdowns[j])),
         },
         "seconds_to_process": round(time.time() - t0, 1),
     }
