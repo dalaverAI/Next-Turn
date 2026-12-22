@@ -27,7 +27,9 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from metrics import frame_metrics, ski_state, smooth_orientation  # noqa: E402
+from metrics import (frame_metrics, ski_state, smooth_orientation, turn_lean, turn_position,  # noqa: E402
+                     turn_position_label, turn_transitions)
+from poles import fill_short_gaps, find_poles, plant_events, tip_at_snow  # noqa: E402
 from pose import IDX, PoseRunner, smooth_series  # noqa: E402
 from skis import CROP_SHINS, WORK_SHIN, SkiSegmenter, foot_angles, near_frame_ok, ski_lines  # noqa: E402
 from tracking import Box, PersonDetector, smooth_boxes, track  # noqa: E402
@@ -123,6 +125,25 @@ def draw_overlay(f, P, m, skis, th, to_view=lambda p: p):
         p0, p1 = to_view(p0), to_view(p1)
         cv2.line(f, _pt(p0), _pt(p1), (0, 0, 0), th + 3, cv2.LINE_AA)
         cv2.line(f, _pt(p0), _pt(p1), col, th + 1, cv2.LINE_AA)
+    draw_poles(f, skis, th, to_view)
+
+
+C_POLE = (255, 120, 230)  # poles: pink-violet
+
+
+def draw_poles(f, skis, th, to_view=lambda p: p):
+    for s in "lr":
+        p = skis.get(f"pole_{s}")
+        if p is None:
+            continue
+        g, t = to_view(np.array(p[:2])), to_view(np.array(p[2:]))
+        cv2.line(f, _pt(g), _pt(t), (0, 0, 0), th + 2, cv2.LINE_AA)
+        cv2.line(f, _pt(g), _pt(t), C_POLE, max(1, th), cv2.LINE_AA)
+        if skis.get(f"pole_{s}_planted"):
+            cv2.circle(f, _pt(t), 3 * th + 4, (60, 60, 255), -1, cv2.LINE_AA)
+            cv2.circle(f, _pt(t), 3 * th + 4, (255, 255, 255), max(1, th // 2), cv2.LINE_AA)
+        else:
+            cv2.circle(f, _pt(t), th + 2, C_POLE, -1, cv2.LINE_AA)
 
 
 def _text(img, s, org, scale, col=(255, 255, 255), bold=2):
@@ -157,6 +178,16 @@ def panel_lines(m, skis, t, status, box=None):
         (f"Knee bend:  L {m['l_knee_bend']:3.0f}  R {m['r_knee_bend']:3.0f}", C_LOWER),
         (f"Ankle bend: L {m['l_ankle_bend']:3.0f}  R {m['r_ankle_bend']:3.0f}", C_LOWER),
     ]
+    pl = []
+    for s, nm in (("l", "L"), ("r", "R")):
+        if skis.get(f"pole_{s}") is None:
+            pl.append(f"{nm} not seen")
+        else:
+            pl.append(f"{nm} PLANTED" if skis.get(f"pole_{s}_planted") else f"{nm} in the air")
+    tp = skis.get("turn_pos", np.nan)
+    tp_s = "" if np.isnan(tp) else f"  ({turn_position_label(tp)})"
+    planted_now = any(skis.get(f"pole_{s}_planted") for s in "lr")
+    L.append((f"Poles: {', '.join(pl)}" + (tp_s if planted_now else ""), C_POLE))
     st = skis.get("status", "unknown")
     if st == "unknown":
         L.append(("Skis: not seen clearly", SKI_COL[st]))
@@ -249,6 +280,8 @@ def main():
     ap.add_argument("--start-frame", type=int, default=0)
     ap.add_argument("--target", default=None)
     ap.add_argument("--name", default=None)
+    ap.add_argument("--hide-graphics", action="store_true",
+                    help="paint over bright coloured overlays drawn into the video before finding poles")
     ap.add_argument("--reuse", action="store_true", help="reuse saved tracking and pose from a previous run")
     args = ap.parse_args()
     ensure_models()
@@ -317,6 +350,34 @@ def main():
     seg_s = np.stack([smooth_orientation(seg_ang[:, j], radius=3, min_count=3) for j in range(2)], 1)
     print(f"  skis done {time.time() - t0:.0f}s")
 
+    # poles: found from each hand, short gaps bridged, plants = tip at snow level
+    pole = np.full((n, 2, 4), np.nan)
+    for i in range(n):
+        if np.isnan(img[i, 0, 0]) or sboxes[i] is None or sboxes[i].h < MIN_RELIABLE_HEIGHT:
+            continue
+        res = find_poles(frames[i], img[i], hide_graphics=args.hide_graphics)
+        for j, s in enumerate("lr"):
+            if res[s] is not None:
+                pole[i, j] = np.r_[res[s][0], res[s][1]]
+    pole_found = ~np.isnan(pole[:, :, 0])
+    pole = fill_short_gaps(pole, img)
+    planted = np.zeros((n, 2), bool)
+    for i in range(n):
+        for j in range(2):
+            if not np.isnan(pole[i, j, 0]):
+                planted[i, j] = tip_at_snow(img[i], pole[i, j, 2:])
+    lean = turn_lean(img, fps)
+    transitions = turn_transitions(lean, fps)
+    plants = []
+    for j, s in enumerate("lr"):
+        for a, b in plant_events(planted[:, j], fps):
+            frac = turn_position(a, transitions)
+            plants.append({"pole": "left" if s == "l" else "right", "start_s": round(a / fps, 2),
+                           "end_s": round(b / fps, 2), "turn_position": None if np.isnan(frac) else round(frac, 2),
+                           "when": turn_position_label(frac)})
+    plants.sort(key=lambda p: p["start_s"])
+    print(f"  poles done {time.time() - t0:.0f}s, {len(plants)} plants")
+
     rows, metrics_all, ski_all = [], [], []
     for i in range(n):
         m = frame_metrics(img[i], world_s[i], vis[i]) if not np.isnan(img[i, 0, 0]) else {}
@@ -326,13 +387,21 @@ def main():
             sk[f"{s}_line"] = seg_line[i, j]  # this frame's outline, for drawing
             sk[f"{s}_boot_angle"] = foot[i, j]
         sk["diff"], sk["status"] = ski_state(sk["l_angle"], sk["r_angle"])
+        for j, s in enumerate("lr"):
+            sk[f"pole_{s}"] = None if np.isnan(pole[i, j, 0]) else pole[i, j]
+            sk[f"pole_{s}_planted"] = bool(planted[i, j])
+        sk["turn_pos"] = turn_position(i, transitions)
         metrics_all.append(m)
         ski_all.append(sk)
         row = {"frame": i, "time_s": round(i / fps, 3), "track": status[i]}
         row.update({k: round(v, 2) for k, v in m.items()})
         row.update({"ski_l_angle": round(sk["l_angle"], 1), "ski_r_angle": round(sk["r_angle"], 1),
                     "boot_l_angle": round(sk["l_boot_angle"], 1), "boot_r_angle": round(sk["r_boot_angle"], 1),
-                    "skis_apart_deg": round(sk["diff"], 1), "skis": sk["status"]})
+                    "skis_apart_deg": round(sk["diff"], 1), "skis": sk["status"],
+                    "lean_deg": round(float(lean[i]), 1), "turn_position": round(float(sk["turn_pos"]), 2)})
+        for j, s in enumerate("lr"):
+            row[f"pole_{s}_tip_x"], row[f"pole_{s}_tip_y"] = (round(float(v), 1) for v in pole[i, j, 2:])
+            row[f"pole_{s}_planted"] = int(planted[i, j])
         for k, nm in enumerate(("nose", "l_shoulder", "r_shoulder", "l_wrist", "r_wrist", "l_hip", "r_hip",
                                 "l_knee", "r_knee", "l_ankle", "r_ankle")):
             row[f"{nm}_x"], row[f"{nm}_y"] = (round(float(v), 1) for v in img[i, IDX[nm]])
@@ -372,6 +441,12 @@ def main():
             "both_found_pct": round(100 * float(np.mean(~np.isnan(seg_s).any(1))), 1),
             "each_ski_found_pct": [round(100 * float(np.mean(~np.isnan(seg_s[:, j]))), 1) for j in range(2)],
             "status_pct": {k: round(100 * st.count(k) / n, 1) for k in SKI_COL},
+        },
+        "poles": {
+            "found_pct": {"left": round(100 * float(pole_found[:, 0].mean()), 1),
+                          "right": round(100 * float(pole_found[:, 1].mean()), 1)},
+            "edge_changes_s": [round(t / fps, 2) for t in transitions],
+            "plants": plants,
         },
         "seconds_to_process": round(time.time() - t0, 1),
     }

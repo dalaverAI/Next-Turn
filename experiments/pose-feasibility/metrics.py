@@ -134,3 +134,50 @@ def smooth_orientation(series: np.ndarray, radius: int = 4, min_count: int = 3) 
 
 
 __all__ = ["frame_metrics", "ski_state", "smooth_orientation", "line_angle"]
+
+
+def turn_lean(img_all: np.ndarray, fps: float) -> np.ndarray:
+    """Sideways lean of the hips over the feet in the picture, degrees, smoothed.
+    + = hips to the picture's right of the feet. Its sign flips at each edge change."""
+    hip = (img_all[:, IDX["l_hip"]] + img_all[:, IDX["r_hip"]]) / 2
+    ank = (img_all[:, IDX["l_ankle"]] + img_all[:, IDX["r_ankle"]]) / 2
+    v = hip - ank
+    lean = np.degrees(np.arctan2(v[:, 0], -v[:, 1]))
+    r = max(1, int(round(0.15 * fps)))
+    out = np.full(len(lean), np.nan)
+    for i in range(len(lean)):
+        w = lean[max(0, i - r): i + r + 1]
+        w = w[~np.isnan(w)]
+        if len(w):
+            out[i] = w.mean()
+    return out
+
+
+def turn_transitions(lean: np.ndarray, fps: float, merge_s: float = 0.6) -> list[int]:
+    """Frames where the lean changes side (edge changes); close flips are merged."""
+    s = np.sign(np.nan_to_num(lean))
+    flips = [i for i in range(1, len(s)) if s[i] != 0 and s[i - 1] != 0 and s[i] != s[i - 1]]
+    merged: list[list[int]] = []
+    for f in flips:
+        if merged and f - merged[-1][-1] <= merge_s * fps:
+            merged[-1].append(f)
+        else:
+            merged.append([f])
+    return [int(round(np.mean(g))) for g in merged]
+
+
+def turn_position(i: int, transitions: list[int]) -> float:
+    """How far through the current turn frame i is: 0 = edge change at its start,
+    1 = edge change at its end. NaN before the first or after the last edge change."""
+    for a, b in zip(transitions[:-1], transitions[1:]):
+        if a <= i <= b:
+            return (i - a) / max(1, b - a)
+    return np.nan
+
+
+def turn_position_label(frac: float) -> str:
+    if np.isnan(frac):
+        return "unknown"
+    if frac < 0.2 or frac > 0.8:
+        return "at the edge change"
+    return "middle of the turn"
