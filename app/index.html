@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b2a4a">
+  <title>Next Turn</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="bar"><span class="logo">Next Turn</span><span class="tag">ski technique check</span></header>
+
+  <!-- Home -->
+  <main id="home" class="screen active">
+    <section class="hero">
+      <h1>Film a skier, get feedback</h1>
+      <p>Record a short run (5 to 20 seconds). Next Turn tracks the body, gives an approximate score and 3 tips with exercises.</p>
+    </section>
+    <button id="btn-camera" class="big primary">
+      <span class="ico">●</span> Record a skier
+    </button>
+    <p class="hint">Your phone will ask to allow the camera the first time.</p>
+    <ul class="tips-film">
+      <li>Stand within about 20 m of the skier</li>
+      <li>Keep the whole body in the frame, head to boots</li>
+      <li>Film from the front or behind, phone held sideways</li>
+    </ul>
+    <div class="upload-row">
+      <label class="big secondary" for="file-input">⬆ Or upload your own video</label>
+      <input id="file-input" type="file" accept="video/*" hidden>
+      <p class="hint">Pick a video from your phone, new or old.</p>
+    </div>
+  </main>
+
+  <!-- Camera -->
+  <main id="camera" class="screen">
+    <div class="stage">
+      <video id="cam-video" playsinline muted autoplay></video>
+      <div id="rec-badge" class="rec-badge" hidden>● REC <span id="rec-time">0:00</span></div>
+    </div>
+    <p id="cam-error" class="error" hidden></p>
+    <div class="row">
+      <button id="btn-cam-back" class="small secondary">Back</button>
+      <button id="btn-record" class="rec-btn" aria-label="Start recording"></button>
+      <span class="spacer"></span>
+    </div>
+  </main>
+
+  <!-- Analysing -->
+  <main id="analysing" class="screen">
+    <div class="stage">
+      <video id="an-video" playsinline muted></video>
+      <canvas id="an-canvas"></canvas>
+    </div>
+    <div class="progress"><div id="progress-bar"></div></div>
+    <p id="an-status" class="status">Loading the body tracker…</p>
+  </main>
+
+  <!-- Results -->
+  <main id="results" class="screen">
+    <div class="stage">
+      <video id="res-video" playsinline muted controls loop></video>
+      <canvas id="res-canvas"></canvas>
+    </div>
+    <section id="res-body"></section>
+    <button id="btn-again" class="big primary">Analyse another video</button>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
