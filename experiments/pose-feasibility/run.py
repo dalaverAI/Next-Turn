@@ -280,6 +280,8 @@ def main():
     ap.add_argument("--start-frame", type=int, default=0)
     ap.add_argument("--target", default=None)
     ap.add_argument("--name", default=None)
+    ap.add_argument("--hide-graphics", action="store_true",
+                    help="paint over bright coloured overlays drawn into the video before finding poles")
     ap.add_argument("--reuse", action="store_true", help="reuse saved tracking and pose from a previous run")
     args = ap.parse_args()
     ensure_models()
@@ -353,7 +355,7 @@ def main():
     for i in range(n):
         if np.isnan(img[i, 0, 0]) or sboxes[i] is None or sboxes[i].h < MIN_RELIABLE_HEIGHT:
             continue
-        res = find_poles(frames[i], img[i])
+        res = find_poles(frames[i], img[i], hide_graphics=args.hide_graphics)
         for j, s in enumerate("lr"):
             if res[s] is not None:
                 pole[i, j] = np.r_[res[s][0], res[s][1]]

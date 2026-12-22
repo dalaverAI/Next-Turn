@@ -35,8 +35,11 @@ def _shin(img_pts):
     return float(np.mean([np.linalg.norm(img_pts[IDX[f"{s}_knee"]] - img_pts[IDX[f"{s}_ankle"]]) for s in "lr"]))
 
 
-def find_poles(frame: np.ndarray, img_pts: np.ndarray):
-    """Returns {"l": (grip_xy, tip_xy, length_in_shins, score) | None, "r": ...} in frame pixels."""
+def find_poles(frame: np.ndarray, img_pts: np.ndarray, hide_graphics: bool = False):
+    """hide_graphics paints over bright coloured overlays first (it would also hide
+    brightly coloured poles, so it is off unless the clip has drawn-on graphics).
+
+    Returns {"l": (grip_xy, tip_xy, length_in_shins, score) | None, "r": ...} in frame pixels."""
     none = {"l": None, "r": None}
     if np.any(np.isnan(img_pts)):
         return none
@@ -55,13 +58,12 @@ def find_poles(frame: np.ndarray, img_pts: np.ndarray):
     k = WORK_SHIN / shin
     roi = cv2.resize(roi, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC if k > 1 else cv2.INTER_AREA)
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    # Paint over bright, strongly coloured on-screen graphics (the snowplough
-    # clip has a dashed blue guide line drawn into the video). Note this would
-    # also hide brightly coloured poles.
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    graphic = cv2.dilate(((hsv[..., 1] > 150) & (hsv[..., 2] > 170)).astype(np.uint8), np.ones((9, 9), np.uint8))
-    if graphic.any():
-        gray = cv2.inpaint(gray, graphic, 5, cv2.INPAINT_TELEA)
+    if hide_graphics:
+        # e.g. the dashed blue guide line drawn into the snowplough test clip
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        graphic = cv2.dilate(((hsv[..., 1] > 150) & (hsv[..., 2] > 170)).astype(np.uint8), np.ones((9, 9), np.uint8))
+        if graphic.any():
+            gray = cv2.inpaint(gray, graphic, 5, cv2.INPAINT_TELEA)
     segs = _LSD.detect(gray)[0]
     if segs is None:
         return none

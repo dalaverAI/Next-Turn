@@ -35,6 +35,10 @@ Models download into `models/` on first run. Constant frame rate input is
 best; screen recordings were first converted with
 `ffmpeg -i in.mp4 -vf "crop=...,fps=30" -an out.mp4` to remove black bars.
 
+`--hide-graphics` paints over bright coloured overlays drawn into the video
+(like the snowplough clip's guide line) before looking for poles. It is off by
+default because it would also hide brightly coloured poles.
+
 `--reuse` skips tracking, pose and ski outlines and reuses the saved
 `*_raw.npz` and `*_skimasks.npz`, for quick changes to the ski lines, numbers
 or drawing.
@@ -85,3 +89,25 @@ from a pure side view the two skis overlap and are reported as parallel when
 the other boot sits on the first ski's line; a ski pointing straight at the
 camera shows as a short blob and is sometimes missed; ski shadows are
 occasionally outlined as skis.
+
+## Ski camp clips (2026-12-22)
+
+Seven clips from a ski camp (two were the same file; two were long coaching
+videos with pauses, of which the two longest moving parts each were used).
+Filmed from below the skier at 960x540. Not stored in this repository.
+
+| Clip | Skier height | Body | Skis: parallel / wrongly "not parallel" / unknown | Poles found (L / R) |
+|---|---|---|---|---|
+| 1 (= 2) | 226 px | good; a few frames with hands on the body | 72% / 1% / 22% | 55% / 55% |
+| 3, part a (slow motion) | 226 px | very good | 76% / 7% / 10% | 59% / 67% |
+| 3, part b | 314 px | very good | 86% / 0% / 14% | 73% / 86% |
+| 4 (480x270) | 73 px | poor: too small two thirds of the time | mostly unknown | ~10% |
+| 5 | 244 px | good; legs mixed up in some side-on frames | 66% / 5% / 18% | 53% / 73% |
+| 6, part a (side view) | 180 px | good | 82% / 3% / 2%; ski shadows sometimes outlined | 76% / 51% |
+| 6, part b | 198 px | good | 54% / 18% / 19% | 47% / 81% |
+| 7 | 274 px | good | 72% / 4% / 12% | 44% / 41% |
+
+Edge changes were found every ~2.5-3 s in clips 1, 5 and 7, matching the turn
+rhythm. Pole plants are over-counted (32 in clip 1 for 11 edge changes): a
+pole hanging low near the snow also counts, so plants need a stillness check
+next.
